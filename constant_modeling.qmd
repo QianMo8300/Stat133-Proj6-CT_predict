@@ -1,0 +1,59 @@
+---
+format: typst
+---
+## Load Data and clean
+```{r}
+library(Proj6)
+library(tidyverse)
+
+data(citbi_raw)
+citbi_clean <- to_na(citbi_raw) |>
+  clean()
+
+
+```
+
+## no_citbi model
+```{r}
+citbi_clean <- citbi_clean |>
+  mutate(
+    no_citbi = FALSE
+  )
+no_citbi <- citbi_clean$no_citbi
+```
+This model is flaw because patients with citbi will not be treated.
+
+
+## all_citbi model
+```{r}
+citbi_clean <- citbi_clean |>
+  mutate(
+    all_citbi = TRUE
+  )
+all_citbi <- citbi_clean$all_citbi
+```
+This model is also flaw because it treats all the patients no matter if they actually have citbi. 
+
+## calculation
+
+```{r}
+
+reality <- citbi_clean$ciTBI
+df_no <- combo(reality, no_citbi)
+df_all <- combo(reality, all_citbi)
+
+df_const <- full_join(df_no, df_all, by = "status")
+
+APR_const <- tibble(
+  status = c("Accuracy", "Precision", "Recall"),
+  no_citbi = c(accuracy(reality, no_citbi), precision(reality, no_citbi), recall(reality, no_citbi)),
+  all_citbi = c(accuracy(reality, all_citbi), precision(reality, all_citbi), recall(reality, all_citbi))
+)
+
+```
+The recall matrix is the most important among the three. 
+
+
+
+
+

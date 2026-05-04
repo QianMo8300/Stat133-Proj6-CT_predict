@@ -1,0 +1,253 @@
+---
+format: typst
+---
+## Load Data and clean
+
+```{r}
+library(Proj6)
+library(tidyverse)
+library(tidymodels)
+set.seed(133)
+
+data("citbi_raw")
+
+citbi_clean <- clean(citbi_raw)
+
+
+citbi_clean2 <- citbi_clean |>
+  mutate(.id = row_number())
+
+```
+
+## Drop na and Split data
+```{r}
+na_prop <- colMeans(is.na(citbi_clean2))
+
+cols_to_drop <- names(na_prop[na_prop > 0.10])   
+
+citbi_model <- citbi_clean2 |>
+  select(-all_of(cols_to_drop))
+
+
+ model_data <- citbi_model |>
+  drop_na(ciTBI)  # target
+#  drop_na()   
+
+model_data <- model_data |>
+  mutate(ciTBI = factor(ciTBI, levels = c(FALSE, TRUE)))
+
+
+split <- initial_split(model_data, prop = 0.7)
+train <- training(split)
+test <- testing(split)
+
+model_predictions <- list()
+
+```
+
+## Create Recipe
+```{r}
+rec <- recipe(ciTBI ~ ., data = model_data) |>
+  update_role(clavicle_trauma, PosIntFinal, Age, new_role = "exclude") |> 
+  update_role(.id, new_role = "id") |>      # keep id but not a predictor
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |> 
+  step_normalize(all_numeric_predictors()) |>
+  step_zv(all_predictors())
+
+```
+
+
+## Fit Logistic model
+```{r}
+
+log_spec <- logistic_reg(mode = "classification") |> 
+  set_engine("glm")
+
+log_wf <- workflow() |> 
+  add_model(log_spec) |> 
+  add_recipe(rec)
+
+log_fit <- fit(log_wf, data = train)
+
+log_probs <- predict(log_fit, new_data = test, type = "prob")  
+
+threshold <- 0.22
+
+log_preds <- log_probs |>
+  mutate(
+    .pred_class =  ifelse(log_probs$.pred_TRUE >= threshold, 1, 0) ,
+    .id = test$.id
+  )
+
+
+model_predictions$logistic <- log_preds$.pred_class
+
+```
+
+## Fit Knn model
+```{r}
+knn_spec <- nearest_neighbor(mode = "classification", neighbors = 15) |>
+  set_engine("kknn")
+
+knn_wf <- workflow() |>
+  add_model(knn_spec) |>
+  add_recipe(rec)
+
+knn_fit <- fit(knn_wf, data = train)
+
+knn_preds <- predict(knn_fit, test, type = "class") |> 
+    mutate(.id = test$.id)
+
+model_predictions$knn <- knn_preds$.pred_class
+
+```
+
+## Calculation 1
+```{r}
+citbi_with_preds <- citbi_clean2 |>
+  left_join(log_preds, by = ".id") |>
+  rename(log_pred = .pred_class ) |>
+  left_join(knn_preds, by= '.id') |>
+  rename(knn_pred = .pred_class )
+
+reality = citbi_with_preds$ciTBI
+pred_log = citbi_with_preds$log_pred
+pred_knn = citbi_with_preds$knn_pred
+pred_log <- pred_log == 1
+pred_knn <- pred_knn == "TRUE"
+df_log <- combo(reality, pred_log)
+df_knn <- combo(reality, pred_knn)
+
+df_model <- full_join(df_log, df_knn, by = "status")
+df_model
+
+APR_model <- tibble(
+  status = c("Accuracy", "Precision", "Recall"),
+  log_pred = c(Proj6::accuracy(reality, pred_log), Proj6::precision(reality, pred_log), Proj6::recall(reality, pred_log)),
+  knn_pred = c(Proj6::accuracy(reality, pred_knn), Proj6::precision(reality, pred_knn), Proj6::recall(reality, pred_knn))
+)
+APR_model
+
+```
+
+## Calculation \beta score
+```{r}
+F_beta <- function(beta, precision, recall) {
+  (1 + beta^2) * precision * recall / ((beta^2 * precision) + recall)
+}
+
+# Logistic
+F_log_b05 <- F_beta(0.5, Proj6::precision(reality, pred_log), Proj6::recall(reality, pred_log))
+F_log_b1  <- F_beta(1,   Proj6::precision(reality, pred_log), Proj6::recall(reality, pred_log))
+F_log_b2  <- F_beta(2,   Proj6::precision(reality, pred_log), Proj6::recall(reality, pred_log))
+
+# KNN
+F_knn_b05 <- F_beta(0.5, Proj6::precision(reality, pred_knn), Proj6::recall(reality, pred_knn))
+F_knn_b1  <- F_beta(1,   Proj6::precision(reality, pred_knn), Proj6::recall(reality, pred_knn))
+F_knn_b2  <- F_beta(2,   Proj6::precision(reality, pred_knn), Proj6::recall(reality, pred_knn))
+
+Metrics <- tibble(
+  Metric = c("Accuracy", "Precision", "Recall", 
+             "F0.5 Score", "F1 Score", "F2 Score"),
+  
+  Logistic = c(
+    Proj6::accuracy(reality, pred_log),
+    Proj6::precision(reality, pred_log),
+    Proj6::recall(reality, pred_log),
+    F_log_b05,
+    F_log_b1,
+    F_log_b2
+  ),
+  
+  KNN = c(
+    Proj6::accuracy(reality, pred_knn),
+    Proj6::precision(reality, pred_knn),
+    Proj6::recall(reality, pred_knn),
+    F_knn_b05,
+    F_knn_b1,
+    F_knn_b2
+  )
+)
+
+Metrics
+
+```
+F_\beta score is a combination of recall and accuracy value. The more the \beta value is, the more the model is emphasized on recall. Since we don't want to have miss-diagnosis, F2 score would be better. 
+
+It is clear that Logistic model is a much better model. 
+
+## Second Method
+
+```{r}
+model_data <- citbi_clean2 |>
+  mutate(
+    DeathTBI = ifelse(is.na(DeathTBI), 0, DeathTBI),
+    ciTBI = ifelse(is.na(ciTBI), FALSE, ciTBI),
+    Vomit = ifelse(is.na(Vomit), 0, Vomit),
+    ActNorm = ifelse(is.na(ActNorm), 1, ActNorm)
+         )
+
+
+model_data <- model_data |>
+  mutate(ciTBI = factor(ciTBI, levels = c(FALSE, TRUE)))
+
+
+split <- initial_split(model_data, prop = 0.7)
+train <- training(split)
+test <- testing(split)
+```
+
+
+```{r}
+rec <- recipe(ciTBI ~ DeathTBI + Age + GCSTotal + Vomit + ActNorm, 
+              data = train) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_zv(all_predictors())
+```
+
+```{r}
+log_spec <- logistic_reg(mode = "classification") |> 
+  set_engine("glm")
+
+log_wf <- workflow() |> 
+  add_model(log_spec) |> 
+  add_recipe(rec)
+
+
+log_fit <- fit(log_wf, data = train)
+
+log_probs <- predict(log_fit, new_data = test, type = "prob")  |> 
+    mutate(.id = test$.id)
+
+threshold <- 0.10
+
+log_pred <- ifelse(log_probs$.pred_TRUE >= threshold, 1, 0)
+
+
+
+```
+
+
+
+```{r}
+citbi_with_preds <- citbi_clean2 |>
+  left_join(log_preds, by = ".id") |>
+  rename(log_pred = .pred_class ) 
+
+reality = citbi_with_preds$ciTBI
+pred_log = citbi_with_preds$log_pred
+pred_log <- pred_log == "TRUE"
+df_log <- combo(reality, pred_log)
+
+df_log
+
+APR_model <- tibble(
+  status = c("Accuracy", "Precision", "Recall"),
+  log_pred = c(Proj6::accuracy(reality, pred_log), Proj6::precision(reality, pred_log), Proj6::recall(reality, pred_log))
+)
+APR_model
+```
+
+
